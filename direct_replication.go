@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/litesql/go-ha"
-	"github.com/luxfi/consensus"
+	"lux.network/consensus"
 )
 
 // Quasar consensus-backed replication: change-sets are proposed as consensus

@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 
-	"github.com/hanzoai/base/core"
+	"hanzo.ai/base/core"
 	"github.com/litesql/go-ha"
 )
 

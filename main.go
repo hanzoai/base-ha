@@ -19,9 +19,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hanzoai/base"
-	"github.com/hanzoai/base/core"
-	"github.com/hanzoai/dbx"
+	"hanzo.ai/base"
+	"hanzo.ai/base/core"
+	"hanzo.ai/dbx"
 	"github.com/litesql/go-ha"
 	sqliteha "github.com/litesql/go-sqlite-ha"
 )
