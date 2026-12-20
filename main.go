@@ -19,11 +19,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/litesql/go-ha"
+	sqliteha "github.com/litesql/go-sqlite-ha"
 	"hanzo.ai/base"
 	"hanzo.ai/base/core"
 	"hanzo.ai/dbx"
-	"github.com/litesql/go-ha"
-	sqliteha "github.com/litesql/go-sqlite-ha"
 )
 
 var (

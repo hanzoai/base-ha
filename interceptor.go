@@ -4,8 +4,8 @@ import (
 	"context"
 	"database/sql"
 
-	"hanzo.ai/base/core"
 	"github.com/litesql/go-ha"
+	"hanzo.ai/base/core"
 )
 
 // ChangeSetInterceptor bridges go-ha change-set events into Base's model
