@@ -8,6 +8,7 @@ require (
 	hanzo.ai/base v1.5.113
 	hanzo.ai/dbx v1.17.6
 	lux.network/consensus v1.36.100
+	lux.network/zap v1.2.14
 )
 
 require (
@@ -153,7 +154,6 @@ require (
 	lux.network/pulsar v1.9.8 // indirect
 	lux.network/sampler v1.2.1 // indirect
 	lux.network/threshold v1.12.19 // indirect
-	lux.network/zap v1.2.13 // indirect
 	modernc.org/libc v1.72.3 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect

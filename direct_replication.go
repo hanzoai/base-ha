@@ -1,16 +1,12 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,11 +15,11 @@ import (
 	"lux.network/consensus"
 )
 
-// Quasar consensus-backed replication: change-sets are proposed as consensus
-// blocks, totally ordered by the Chain engine, and applied on acceptance.
-//
-// Transport is direct HTTP (POST /_ha/replicate). No broker required.
-// Hanzo pubsub is available as an optional fallback via BASE_PUBSUB_URL.
+// Quasar consensus-backed replication over native binary ZAP (lux.network/zap).
+// Change-sets are proposed as consensus blocks, totally ordered by the Chain
+// engine, broadcast to peers via ZAPOpBaseReplicate, and caught up via
+// ZAPOpBaseReplicateLog. Pure native ZAP — zero gRPC, zero HTTP fallback,
+// zero broker.
 
 var replicationProcessID = time.Now().UnixNano()
 
@@ -33,14 +29,14 @@ var replicationProcessID = time.Now().UnixNano()
 
 type ConsensusPublisher struct {
 	chain  *consensus.Chain
+	zap    *BaseZAPTransport
 	peers  []string
 	nodeID consensus.NodeID
 	seq    atomic.Uint64
-	client *http.Client
 	log    *changeLog
 }
 
-func NewConsensusPublisher(nodeID string, peers []string) *ConsensusPublisher {
+func NewConsensusPublisher(nodeID string, zt *BaseZAPTransport, peers []string) *ConsensusPublisher {
 	cfg := consensus.DefaultConfig()
 	cfg.Alpha = 1 // single-writer: self-accept is sufficient
 	chain := consensus.NewChain(cfg)
@@ -49,13 +45,19 @@ func NewConsensusPublisher(nodeID string, peers []string) *ConsensusPublisher {
 	var nid consensus.NodeID
 	copy(nid[:], nodeID)
 
-	return &ConsensusPublisher{
+	p := &ConsensusPublisher{
 		chain:  chain,
+		zap:    zt,
 		peers:  peers,
 		nodeID: nid,
-		client: &http.Client{Timeout: 5 * time.Second},
 		log:    newChangeLog(4096),
 	}
+	if zt != nil {
+		zt.RegisterLogHandler(func(since uint64) []logEntry {
+			return p.log.since(since)
+		})
+	}
+	return p
 }
 
 func (p *ConsensusPublisher) Publish(cs *ha.ChangeSet) error {
@@ -68,7 +70,6 @@ func (p *ConsensusPublisher) Publish(cs *ha.ChangeSet) error {
 		return err
 	}
 
-	// Wrap as a consensus block
 	blockID := hashToID(data, seq)
 	parentID := consensus.GenesisID
 	if seq > 1 {
@@ -88,74 +89,66 @@ func (p *ConsensusPublisher) Publish(cs *ha.ChangeSet) error {
 		return fmt.Errorf("consensus add: %w", err)
 	}
 
-	// Self-vote: writer is the authority in single-writer mode
+	// Self-vote: writer is the authority in single-writer mode.
 	vote := consensus.NewVote(blockID, consensus.VoteCommit, p.nodeID)
 	vote.Signature = []byte("writer-authority")
 	if err := p.chain.RecordVote(ctx, vote); err != nil {
 		return fmt.Errorf("consensus vote: %w", err)
 	}
 
-	// Store in local log for catch-up pulls
 	p.log.append(seq, data)
 
-	// Broadcast to peers
-	envelope, _ := json.Marshal(replicateEnvelope{Seq: seq, Block: data})
-	var wg sync.WaitGroup
-	for _, peer := range p.peers {
-		wg.Add(1)
-		go func(peer string) {
-			defer wg.Done()
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, peer+"/_ha/replicate", bytes.NewReader(envelope))
-			if err != nil {
-				return
-			}
-			req.Header.Set("Content-Type", "application/json")
-			resp, err := p.client.Do(req)
-			if err != nil {
-				slog.Debug("replicate: broadcast failed", "peer", peer, "error", err)
-				return
-			}
-			resp.Body.Close()
-		}(peer)
+	if p.zap != nil {
+		env := replicateEnvelope{
+			Seq:           seq,
+			SenderZAPAddr: p.zap.Addr(),
+			Block:         data,
+		}
+		var wg sync.WaitGroup
+		for _, peer := range p.peers {
+			wg.Add(1)
+			go func(peer string) {
+				defer wg.Done()
+				rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				if err := p.zap.SendReplicate(rctx, peer, env); err != nil {
+					slog.Debug("replicate: zap broadcast failed", "peer", peer, "error", err)
+				}
+			}(peer)
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 
-	slog.Debug("replicate: published via consensus", "seq", seq, "accepted", p.chain.IsAccepted(blockID))
+	slog.Debug("replicate: published via consensus zap", "seq", seq, "accepted", p.chain.IsAccepted(blockID))
 	return nil
 }
 
 func (p *ConsensusPublisher) Sequence() uint64 { return p.seq.Load() }
-
-// HandleLog serves /_ha/replicate/log?since=N for catch-up.
-func (p *ConsensusPublisher) HandleLog(w http.ResponseWriter, r *http.Request) {
-	var since uint64
-	fmt.Sscanf(r.URL.Query().Get("since"), "%d", &since)
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(p.log.since(since))
-}
 
 // ---------------------------------------------------------------------------
 // ConsensusSubscriber — replicas receive blocks, apply via consensus ordering
 // ---------------------------------------------------------------------------
 
 type ConsensusSubscriber struct {
-	mu          sync.Mutex
-	chain       *consensus.Chain
-	node        string
-	nodeID      consensus.NodeID
-	writerURL   string
-	db          *sql.DB
-	interceptor ha.ChangeSetInterceptor
-	streamSeq   atomic.Uint64
-	started     bool
-	inbound     chan replicateEnvelope
-	closeCh     chan struct{}
+	mu            sync.Mutex
+	chain         *consensus.Chain
+	node          string
+	nodeID        consensus.NodeID
+	zap           *BaseZAPTransport
+	writerZAPAddr string
+	db            *sql.DB
+	interceptor   ha.ChangeSetInterceptor
+	streamSeq     atomic.Uint64
+	started       bool
+	inbound       chan replicateEnvelope
+	closeCh       chan struct{}
 }
 
 type ConsensusSubscriberConfig struct {
-	Node        string
-	WriterURL   string
-	Interceptor ha.ChangeSetInterceptor
+	Node          string
+	ZAP           *BaseZAPTransport
+	WriterZAPAddr string
+	Interceptor   ha.ChangeSetInterceptor
 }
 
 func NewConsensusSubscriber(cfg ConsensusSubscriberConfig) *ConsensusSubscriber {
@@ -167,15 +160,22 @@ func NewConsensusSubscriber(cfg ConsensusSubscriberConfig) *ConsensusSubscriber 
 	var nid consensus.NodeID
 	copy(nid[:], cfg.Node)
 
-	return &ConsensusSubscriber{
-		chain:       chain,
-		node:        cfg.Node,
-		nodeID:      nid,
-		writerURL:   cfg.WriterURL,
-		interceptor: cfg.Interceptor,
-		inbound:     make(chan replicateEnvelope, 4096),
-		closeCh:     make(chan struct{}),
+	s := &ConsensusSubscriber{
+		chain:         chain,
+		node:          cfg.Node,
+		nodeID:        nid,
+		zap:           cfg.ZAP,
+		writerZAPAddr: cfg.WriterZAPAddr,
+		interceptor:   cfg.Interceptor,
+		inbound:       make(chan replicateEnvelope, 4096),
+		closeCh:       make(chan struct{}),
 	}
+	if cfg.ZAP != nil {
+		cfg.ZAP.RegisterReplicateHandler(func(env replicateEnvelope) {
+			s.Receive(env)
+		})
+	}
+	return s
 }
 
 func (s *ConsensusSubscriber) SetDB(db *sql.DB)  { s.db = db }
@@ -214,7 +214,7 @@ func (s *ConsensusSubscriber) DeliveredInfo(_ context.Context, _ string) (any, e
 	return map[string]uint64{"seq": s.LatestSeq()}, nil
 }
 
-// Receive is called by the HTTP handler when a block arrives.
+// Receive enqueues a replicated block arrived over native binary ZAP.
 func (s *ConsensusSubscriber) Receive(env replicateEnvelope) {
 	select {
 	case s.inbound <- env:
@@ -224,7 +224,6 @@ func (s *ConsensusSubscriber) Receive(env replicateEnvelope) {
 }
 
 func (s *ConsensusSubscriber) applyLoop() {
-	// Wait for DB to be set by go-ha connector
 	for s.db == nil {
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -239,7 +238,6 @@ func (s *ConsensusSubscriber) applyLoop() {
 }
 
 func (s *ConsensusSubscriber) processBlock(env replicateEnvelope) {
-	// Add to local consensus chain
 	blockID := hashToID(env.Block, env.Seq)
 	parentID := consensus.GenesisID
 	if env.Seq > 1 {
@@ -256,12 +254,10 @@ func (s *ConsensusSubscriber) processBlock(env replicateEnvelope) {
 	}
 	s.chain.Add(ctx, block)
 
-	// Vote to accept (writer authority is trusted)
 	vote := consensus.NewVote(blockID, consensus.VoteCommit, s.nodeID)
 	vote.Signature = []byte("replica-ack")
 	s.chain.RecordVote(ctx, vote)
 
-	// Apply the change-set
 	var cs ha.ChangeSet
 	if err := json.Unmarshal(env.Block, &cs); err != nil {
 		slog.Error("replicate: unmarshal failed", "error", err)
@@ -293,40 +289,30 @@ func (s *ConsensusSubscriber) updateSeq(seq uint64) {
 }
 
 func (s *ConsensusSubscriber) catchupLoop() {
-	if s.writerURL == "" {
+	if s.zap == nil || s.writerZAPAddr == "" {
 		return
 	}
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
-	client := &http.Client{Timeout: 5 * time.Second}
 
 	for {
 		select {
 		case <-s.closeCh:
 			return
 		case <-ticker.C:
-			s.catchup(client)
+			s.catchup()
 		}
 	}
 }
 
-func (s *ConsensusSubscriber) catchup(client *http.Client) {
+func (s *ConsensusSubscriber) catchup() {
 	since := s.LatestSeq()
-	resp, err := client.Get(fmt.Sprintf("%s/_ha/replicate/log?since=%d", s.writerURL, since))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	entries, err := s.zap.FetchLog(ctx, s.writerZAPAddr, since)
+	cancel()
 	if err != nil {
 		return
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return
-	}
-
-	var entries []logEntry
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if err := json.Unmarshal(body, &entries); err != nil {
-		return
-	}
-
 	for _, e := range entries {
 		if e.Seq <= since {
 			continue
@@ -340,13 +326,14 @@ func (s *ConsensusSubscriber) catchup(client *http.Client) {
 // ---------------------------------------------------------------------------
 
 type replicateEnvelope struct {
-	Seq   uint64          `json:"seq"`
-	Block json.RawMessage `json:"block"`
+	Seq           uint64
+	SenderZAPAddr string
+	Block         json.RawMessage
 }
 
 type logEntry struct {
-	Seq  uint64          `json:"seq"`
-	Data json.RawMessage `json:"data"`
+	Seq  uint64
+	Data json.RawMessage
 }
 
 // ---------------------------------------------------------------------------
@@ -411,5 +398,4 @@ func hashToID(data []byte, seq uint64) consensus.ID {
 var (
 	_ ha.Publisher  = (*ConsensusPublisher)(nil)
 	_ ha.Subscriber = (*ConsensusSubscriber)(nil)
-	_               = errors.New // keep import
 )

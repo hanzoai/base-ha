@@ -2,15 +2,10 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
-	"net/http"
-	"net/url"
 	"os"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,13 +14,14 @@ import (
 )
 
 // QuasarWriterProvider implements ha.LeaderProvider using Quasar-style
-// deterministic writer-pinning over a heartbeat alive set.
+// deterministic writer-pinning over a native binary ZAP heartbeat alive set.
 //
 // Quasar is leaderless — all nodes are equal validators. SQLite's single-writer
 // constraint is satisfied by ranking alive peers by NodeID; the lowest-sorted
 // gets the write lock. All others are replicas.
 //
-// O(peers) memory, O(1) per heartbeat. No RAFT, no snapshots.
+// O(peers) memory, O(1) per heartbeat. Pure native ZAP — zero gRPC, zero HTTP
+// heartbeat fallback, zero Raft.
 type QuasarWriterProvider struct {
 	cfg         QuasarWriterConfig
 	localTarget string
@@ -33,11 +29,13 @@ type QuasarWriterProvider struct {
 	mu           sync.RWMutex
 	alive        map[string]time.Time
 	urls         map[string]string
+	zapAddrs     map[string]string
 	target       string
 	currentID    string // node-id of the currently elected writer (may be "" before first election)
 	term         uint64 // monotonic; increments on every writer change
 	leaseExpires time.Time
 	closeCh      chan struct{}
+	closeOnce    sync.Once
 	ready        chan struct{}
 	readyOnce    sync.Once
 	started      atomic.Bool
@@ -46,6 +44,7 @@ type QuasarWriterProvider struct {
 type QuasarWriterConfig struct {
 	NodeID            string
 	LocalTarget       string
+	ZAP               *BaseZAPTransport
 	Peers             []string
 	HeartbeatInterval time.Duration
 	LeaseTimeout      time.Duration
@@ -65,13 +64,28 @@ func NewQuasarWriterProvider(cfg QuasarWriterConfig) (*QuasarWriterProvider, err
 	if cfg.LeaseTimeout == 0 {
 		cfg.LeaseTimeout = 3 * cfg.HeartbeatInterval
 	}
+	zapAddrs := make(map[string]string)
+	if cfg.ZAP != nil {
+		zapAddrs[cfg.NodeID] = cfg.ZAP.Addr()
+	}
 	p := &QuasarWriterProvider{
 		cfg:         cfg,
 		localTarget: cfg.LocalTarget,
 		alive:       map[string]time.Time{cfg.NodeID: time.Now()},
 		urls:        map[string]string{cfg.NodeID: cfg.LocalTarget},
+		zapAddrs:    zapAddrs,
 		closeCh:     make(chan struct{}),
 		ready:       make(chan struct{}, 1),
+	}
+	if cfg.ZAP != nil {
+		cfg.ZAP.RegisterHeartbeatHandler(func(in heartbeatMsg) heartbeatMsg {
+			p.ingest(in)
+			return heartbeatMsg{
+				NodeID:  p.cfg.NodeID,
+				Target:  p.localTarget,
+				ZAPAddr: cfg.ZAP.Addr(),
+			}
+		})
 	}
 	p.start()
 	return p, nil
@@ -93,7 +107,7 @@ func (p *QuasarWriterProvider) RedirectTarget() string {
 	return p.target
 }
 func (p *QuasarWriterProvider) Ready() chan struct{} { return p.ready }
-func (p *QuasarWriterProvider) Close()               { close(p.closeCh) }
+func (p *QuasarWriterProvider) Close()               { p.closeOnce.Do(func() { close(p.closeCh) }) }
 
 func (p *QuasarWriterProvider) writerID() string {
 	p.mu.RLock()
@@ -115,7 +129,6 @@ func (p *QuasarWriterProvider) writerID() string {
 func (p *QuasarWriterProvider) heartbeatLoop() {
 	ticker := time.NewTicker(p.cfg.HeartbeatInterval)
 	defer ticker.Stop()
-	client := &http.Client{Timeout: p.cfg.HeartbeatInterval}
 	for {
 		select {
 		case <-p.closeCh:
@@ -125,15 +138,17 @@ func (p *QuasarWriterProvider) heartbeatLoop() {
 			p.alive[p.cfg.NodeID] = time.Now()
 			p.mu.Unlock()
 
-			var wg sync.WaitGroup
-			for _, peer := range p.cfg.Peers {
-				wg.Add(1)
-				go func(peer string) {
-					defer wg.Done()
-					p.sendHeartbeat(client, peer)
-				}(peer)
+			if p.cfg.ZAP != nil {
+				var wg sync.WaitGroup
+				for _, peer := range p.cfg.Peers {
+					wg.Add(1)
+					go func(peer string) {
+						defer wg.Done()
+						p.sendHeartbeat(peer)
+					}(peer)
+				}
+				wg.Wait()
 			}
-			wg.Wait()
 
 			writerID := p.writerID()
 			target := p.targetFor(writerID)
@@ -146,19 +161,11 @@ func (p *QuasarWriterProvider) heartbeatLoop() {
 				p.currentID = writerID
 			}
 			p.target = target
-			// Lease expiry = last-seen of the writer + LeaseTimeout. If the
-			// writer's last heartbeat is older than (now - LeaseTimeout) the
-			// lease has already expired; writerID() will pick a new writer
-			// on the next tick. We compute lease_expires from the writer's
-			// last-seen so the gateway can detect staleness without clock skew.
 			if last, ok := p.alive[writerID]; ok {
 				p.leaseExpires = last.Add(p.cfg.LeaseTimeout)
 			} else {
 				p.leaseExpires = time.Now().Add(p.cfg.LeaseTimeout)
 			}
-			// Update the atomic snapshot used by the response-header
-			// middleware. Must happen under the lock so term/url pair
-			// is coherent.
 			setWriterHeader(p.target, p.term)
 			p.mu.Unlock()
 			p.readyOnce.Do(func() { close(p.ready) })
@@ -178,24 +185,15 @@ func (p *QuasarWriterProvider) targetFor(id string) string {
 	return p.localTarget
 }
 
-func (p *QuasarWriterProvider) sendHeartbeat(client *http.Client, peer string) {
-	endpoint, err := url.JoinPath(peer, "/_ha/heartbeat")
+func (p *QuasarWriterProvider) sendHeartbeat(peer string) {
+	ctx, cancel := context.WithTimeout(context.Background(), p.cfg.HeartbeatInterval)
+	defer cancel()
+	reply, err := p.cfg.ZAP.SendHeartbeat(ctx, peer, heartbeatMsg{
+		NodeID:  p.cfg.NodeID,
+		Target:  p.localTarget,
+		ZAPAddr: p.cfg.ZAP.Addr(),
+	})
 	if err != nil {
-		return
-	}
-	body, _ := json.Marshal(heartbeatMsg{NodeID: p.cfg.NodeID, Target: p.localTarget})
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, endpoint, strings.NewReader(string(body)))
-	if err != nil {
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		return
-	}
-	defer resp.Body.Close()
-	var reply heartbeatMsg
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&reply); err != nil {
 		return
 	}
 	p.ingest(reply)
@@ -211,22 +209,15 @@ func (p *QuasarWriterProvider) ingest(msg heartbeatMsg) {
 	if msg.Target != "" {
 		p.urls[msg.NodeID] = msg.Target
 	}
-}
-
-func (p *QuasarWriterProvider) HandleHeartbeat(w http.ResponseWriter, r *http.Request) {
-	var in heartbeatMsg
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
+	if msg.ZAPAddr != "" {
+		p.zapAddrs[msg.NodeID] = msg.ZAPAddr
 	}
-	p.ingest(in)
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(heartbeatMsg{NodeID: p.cfg.NodeID, Target: p.localTarget})
 }
 
 type heartbeatMsg struct {
-	NodeID string `json:"node_id"`
-	Target string `json:"target"`
+	NodeID  string
+	Target  string
+	ZAPAddr string
 }
 
 // LeaderInfo satisfies HAEndpointProvider. Returns the current writer URL,
