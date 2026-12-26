@@ -3,21 +3,23 @@ package main
 import (
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/litesql/go-ha"
 	"lux.network/zap"
 )
 
 // Native binary ZAP opcodes for base-ha writer-lease heartbeats and consensus
-// change-set replication (one pure ZAP path: zero gRPC, zero HTTP fallback).
+// change-set replication (one pure binary ZAP path: zero gRPC, zero JSON,
+// zero HTTP fallback).
 const (
 	ZAPOpBaseHeartbeat    uint16 = 0x61 // peer <-> peer: writer-pin heartbeat exchange
 	ZAPOpBaseReplicate    uint16 = 0x62 // writer -> replica: ordered change-set block
@@ -27,6 +29,18 @@ const (
 const (
 	baseZAPPayloadField = 0
 	baseZAPObjectSize   = 8
+)
+
+// Compact binary value type tags for SQLite / ha.Change argument and column values.
+const (
+	binValNil     uint8 = 0x00
+	binValBool    uint8 = 0x01
+	binValInt64   uint8 = 0x02
+	binValUint64  uint8 = 0x03
+	binValFloat64 uint8 = 0x04
+	binValString  uint8 = 0x05
+	binValBytes   uint8 = 0x06
+	binValTime    uint8 = 0x07
 )
 
 // BaseZAPTransport multiplexes base-ha writer heartbeats, change-set block
@@ -237,7 +251,7 @@ func (t *BaseZAPTransport) FetchLog(ctx context.Context, peerAddr string, since 
 	return decodeLogEntriesBin(raw)
 }
 
-// --- Zero-copy binary ZAP framing & codecs ---
+// --- Zero-copy binary ZAP framing & pure binary codecs (ZERO JSON) ---
 
 func encodeBaseZAPFrame(op uint16, payload []byte) (*zap.Message, error) {
 	b := zap.GetBuilder()
@@ -267,19 +281,319 @@ func appendBaseStr(dst []byte, s string) []byte {
 	return append(dst, s...)
 }
 
-func readBaseBytes(b []byte, pos *int) ([]byte, error) {
-	if *pos+4 > len(b) {
-		return nil, errors.New("base-ha zap: truncated length")
+func appendBaseBytes(dst, b []byte) []byte {
+	dst = binary.BigEndian.AppendUint32(dst, uint32(len(b)))
+	return append(dst, b...)
+}
+
+func appendBaseStrings(dst []byte, ss []string) []byte {
+	dst = binary.BigEndian.AppendUint32(dst, uint32(len(ss)))
+	for _, s := range ss {
+		dst = appendBaseStr(dst, s)
 	}
-	n := int(binary.BigEndian.Uint32(b[*pos : *pos+4]))
+	return dst
+}
+
+func appendBaseValue(dst []byte, v any) []byte {
+	switch x := v.(type) {
+	case nil:
+		return append(dst, binValNil)
+	case bool:
+		dst = append(dst, binValBool)
+		if x {
+			return append(dst, 1)
+		}
+		return append(dst, 0)
+	case int:
+		dst = append(dst, binValInt64)
+		return binary.BigEndian.AppendUint64(dst, uint64(int64(x)))
+	case int8:
+		dst = append(dst, binValInt64)
+		return binary.BigEndian.AppendUint64(dst, uint64(int64(x)))
+	case int16:
+		dst = append(dst, binValInt64)
+		return binary.BigEndian.AppendUint64(dst, uint64(int64(x)))
+	case int32:
+		dst = append(dst, binValInt64)
+		return binary.BigEndian.AppendUint64(dst, uint64(int64(x)))
+	case int64:
+		dst = append(dst, binValInt64)
+		return binary.BigEndian.AppendUint64(dst, uint64(x))
+	case uint:
+		dst = append(dst, binValUint64)
+		return binary.BigEndian.AppendUint64(dst, uint64(x))
+	case uint8:
+		dst = append(dst, binValUint64)
+		return binary.BigEndian.AppendUint64(dst, uint64(x))
+	case uint16:
+		dst = append(dst, binValUint64)
+		return binary.BigEndian.AppendUint64(dst, uint64(x))
+	case uint32:
+		dst = append(dst, binValUint64)
+		return binary.BigEndian.AppendUint64(dst, uint64(x))
+	case uint64:
+		dst = append(dst, binValUint64)
+		return binary.BigEndian.AppendUint64(dst, x)
+	case float32:
+		dst = append(dst, binValFloat64)
+		return binary.BigEndian.AppendUint64(dst, math.Float64bits(float64(x)))
+	case float64:
+		dst = append(dst, binValFloat64)
+		return binary.BigEndian.AppendUint64(dst, math.Float64bits(x))
+	case string:
+		dst = append(dst, binValString)
+		return appendBaseStr(dst, x)
+	case []byte:
+		dst = append(dst, binValBytes)
+		return appendBaseBytes(dst, x)
+	case time.Time:
+		dst = append(dst, binValTime)
+		return binary.BigEndian.AppendUint64(dst, uint64(x.UTC().UnixNano()))
+	default:
+		dst = append(dst, binValString)
+		return appendBaseStr(dst, fmt.Sprint(x))
+	}
+}
+
+func appendBaseValues(dst []byte, vals []any) []byte {
+	dst = binary.BigEndian.AppendUint32(dst, uint32(len(vals)))
+	for _, v := range vals {
+		dst = appendBaseValue(dst, v)
+	}
+	return dst
+}
+
+func readBaseU32(b []byte, pos *int) (uint32, error) {
+	if *pos+4 > len(b) {
+		return 0, errors.New("base-ha zap: truncated u32")
+	}
+	v := binary.BigEndian.Uint32(b[*pos : *pos+4])
 	*pos += 4
-	if n < 0 || *pos+n > len(b) {
+	return v, nil
+}
+
+func readBaseU64(b []byte, pos *int) (uint64, error) {
+	if *pos+8 > len(b) {
+		return 0, errors.New("base-ha zap: truncated u64")
+	}
+	v := binary.BigEndian.Uint64(b[*pos : *pos+8])
+	*pos += 8
+	return v, nil
+}
+
+func readBaseBytes(b []byte, pos *int) ([]byte, error) {
+	n, err := readBaseU32(b, pos)
+	if err != nil {
+		return nil, err
+	}
+	if int(n) < 0 || *pos+int(n) > len(b) {
 		return nil, errors.New("base-ha zap: truncated bytes")
 	}
+	if n == 0 {
+		return nil, nil
+	}
 	out := make([]byte, n)
-	copy(out, b[*pos:*pos+n])
-	*pos += n
+	copy(out, b[*pos:*pos+int(n)])
+	*pos += int(n)
 	return out, nil
+}
+
+func readBaseStr(b []byte, pos *int) (string, error) {
+	raw, err := readBaseBytes(b, pos)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func readBaseStrings(b []byte, pos *int) ([]string, error) {
+	n, err := readBaseU32(b, pos)
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	out := make([]string, n)
+	for i := uint32(0); i < n; i++ {
+		if out[i], err = readBaseStr(b, pos); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func readBaseValue(b []byte, pos *int) (any, error) {
+	if *pos+1 > len(b) {
+		return nil, errors.New("base-ha zap: truncated value tag")
+	}
+	tag := b[*pos]
+	*pos++
+	switch tag {
+	case binValNil:
+		return nil, nil
+	case binValBool:
+		if *pos+1 > len(b) {
+			return nil, errors.New("base-ha zap: truncated bool")
+		}
+		v := b[*pos] != 0
+		*pos++
+		return v, nil
+	case binValInt64:
+		u, err := readBaseU64(b, pos)
+		if err != nil {
+			return nil, err
+		}
+		return int64(u), nil
+	case binValUint64:
+		return readBaseU64(b, pos)
+	case binValFloat64:
+		u, err := readBaseU64(b, pos)
+		if err != nil {
+			return nil, err
+		}
+		return math.Float64frombits(u), nil
+	case binValString:
+		return readBaseStr(b, pos)
+	case binValBytes:
+		return readBaseBytes(b, pos)
+	case binValTime:
+		u, err := readBaseU64(b, pos)
+		if err != nil {
+			return nil, err
+		}
+		return time.Unix(0, int64(u)).UTC(), nil
+	default:
+		return nil, fmt.Errorf("base-ha zap: unknown value tag 0x%02x", tag)
+	}
+}
+
+func readBaseValues(b []byte, pos *int) ([]any, error) {
+	n, err := readBaseU32(b, pos)
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	out := make([]any, n)
+	for i := uint32(0); i < n; i++ {
+		if out[i], err = readBaseValue(b, pos); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// encodeChangeSetBin serializes ha.ChangeSet into a compact binary payload
+// (zero JSON, zero reflection).
+func encodeChangeSetBin(cs *ha.ChangeSet) []byte {
+	dst := make([]byte, 0, 128+len(cs.Changes)*64)
+	dst = appendBaseStr(dst, cs.Node)
+	dst = binary.BigEndian.AppendUint64(dst, uint64(cs.ProcessID))
+	dst = appendBaseStr(dst, cs.Filename)
+	dst = binary.BigEndian.AppendUint64(dst, uint64(cs.Timestamp))
+	dst = appendBaseStr(dst, cs.Subject)
+	dst = binary.BigEndian.AppendUint64(dst, cs.StreamSeq)
+	dst = binary.BigEndian.AppendUint32(dst, uint32(len(cs.Changes)))
+	for _, ch := range cs.Changes {
+		dst = appendBaseStr(dst, ch.Database)
+		dst = appendBaseStr(dst, ch.Table)
+		dst = appendBaseStrings(dst, ch.Columns)
+		dst = appendBaseStrings(dst, ch.PKColumns)
+		dst = appendBaseStr(dst, ch.Operation)
+		dst = binary.BigEndian.AppendUint64(dst, uint64(ch.OldRowID))
+		dst = binary.BigEndian.AppendUint64(dst, uint64(ch.NewRowID))
+		dst = appendBaseValues(dst, ch.OldValues)
+		dst = appendBaseValues(dst, ch.NewValues)
+		dst = appendBaseStr(dst, ch.Command)
+		dst = appendBaseValues(dst, ch.Args)
+		dst = binary.BigEndian.AppendUint64(dst, uint64(ch.TsNs))
+	}
+	return dst
+}
+
+// decodeChangeSetBin decodes a compact binary ha.ChangeSet payload.
+func decodeChangeSetBin(raw []byte) (ha.ChangeSet, error) {
+	var cs ha.ChangeSet
+	pos := 0
+	var err error
+	if cs.Node, err = readBaseStr(raw, &pos); err != nil {
+		return cs, err
+	}
+	pid, err := readBaseU64(raw, &pos)
+	if err != nil {
+		return cs, err
+	}
+	cs.ProcessID = int64(pid)
+	if cs.Filename, err = readBaseStr(raw, &pos); err != nil {
+		return cs, err
+	}
+	ts, err := readBaseU64(raw, &pos)
+	if err != nil {
+		return cs, err
+	}
+	cs.Timestamp = int64(ts)
+	if cs.Subject, err = readBaseStr(raw, &pos); err != nil {
+		return cs, err
+	}
+	if cs.StreamSeq, err = readBaseU64(raw, &pos); err != nil {
+		return cs, err
+	}
+	n, err := readBaseU32(raw, &pos)
+	if err != nil {
+		return cs, err
+	}
+	if n > 0 {
+		cs.Changes = make([]ha.Change, n)
+		for i := uint32(0); i < n; i++ {
+			var ch ha.Change
+			if ch.Database, err = readBaseStr(raw, &pos); err != nil {
+				return cs, err
+			}
+			if ch.Table, err = readBaseStr(raw, &pos); err != nil {
+				return cs, err
+			}
+			if ch.Columns, err = readBaseStrings(raw, &pos); err != nil {
+				return cs, err
+			}
+			if ch.PKColumns, err = readBaseStrings(raw, &pos); err != nil {
+				return cs, err
+			}
+			if ch.Operation, err = readBaseStr(raw, &pos); err != nil {
+				return cs, err
+			}
+			oldID, err := readBaseU64(raw, &pos)
+			if err != nil {
+				return cs, err
+			}
+			ch.OldRowID = int64(oldID)
+			newID, err := readBaseU64(raw, &pos)
+			if err != nil {
+				return cs, err
+			}
+			ch.NewRowID = int64(newID)
+			if ch.OldValues, err = readBaseValues(raw, &pos); err != nil {
+				return cs, err
+			}
+			if ch.NewValues, err = readBaseValues(raw, &pos); err != nil {
+				return cs, err
+			}
+			if ch.Command, err = readBaseStr(raw, &pos); err != nil {
+				return cs, err
+			}
+			if ch.Args, err = readBaseValues(raw, &pos); err != nil {
+				return cs, err
+			}
+			tsNs, err := readBaseU64(raw, &pos)
+			if err != nil {
+				return cs, err
+			}
+			ch.TsNs = int64(tsNs)
+			cs.Changes[i] = ch
+		}
+	}
+	return cs, nil
 }
 
 func encodeHeartbeatBin(m heartbeatMsg) []byte {
@@ -292,22 +606,22 @@ func encodeHeartbeatBin(m heartbeatMsg) []byte {
 
 func decodeHeartbeatBin(raw []byte) (heartbeatMsg, error) {
 	pos := 0
-	id, err := readBaseBytes(raw, &pos)
+	id, err := readBaseStr(raw, &pos)
 	if err != nil {
 		return heartbeatMsg{}, err
 	}
-	target, err := readBaseBytes(raw, &pos)
+	target, err := readBaseStr(raw, &pos)
 	if err != nil {
 		return heartbeatMsg{}, err
 	}
-	zapAddr, err := readBaseBytes(raw, &pos)
+	zapAddr, err := readBaseStr(raw, &pos)
 	if err != nil {
 		return heartbeatMsg{}, err
 	}
 	return heartbeatMsg{
-		NodeID:  string(id),
-		Target:  string(target),
-		ZAPAddr: string(zapAddr),
+		NodeID:  id,
+		Target:  target,
+		ZAPAddr: zapAddr,
 	}, nil
 }
 
@@ -315,17 +629,19 @@ func encodeReplicateBin(env replicateEnvelope) []byte {
 	dst := make([]byte, 0, 16+len(env.SenderZAPAddr)+len(env.Block))
 	dst = binary.BigEndian.AppendUint64(dst, env.Seq)
 	dst = appendBaseStr(dst, env.SenderZAPAddr)
-	dst = binary.BigEndian.AppendUint32(dst, uint32(len(env.Block)))
-	return append(dst, env.Block...)
+	return appendBaseBytes(dst, env.Block)
 }
 
 func decodeReplicateBin(raw []byte) (replicateEnvelope, error) {
 	if len(raw) < 16 {
 		return replicateEnvelope{}, errors.New("base-ha zap: truncated replicate frame")
 	}
-	seq := binary.BigEndian.Uint64(raw[:8])
-	pos := 8
-	sender, err := readBaseBytes(raw, &pos)
+	pos := 0
+	seq, err := readBaseU64(raw, &pos)
+	if err != nil {
+		return replicateEnvelope{}, err
+	}
+	sender, err := readBaseStr(raw, &pos)
 	if err != nil {
 		return replicateEnvelope{}, err
 	}
@@ -335,8 +651,8 @@ func decodeReplicateBin(raw []byte) (replicateEnvelope, error) {
 	}
 	return replicateEnvelope{
 		Seq:           seq,
-		SenderZAPAddr: string(sender),
-		Block:         json.RawMessage(block),
+		SenderZAPAddr: sender,
+		Block:         block,
 	}, nil
 }
 
@@ -349,8 +665,7 @@ func encodeLogEntriesBin(entries []logEntry) []byte {
 	dst = binary.BigEndian.AppendUint32(dst, uint32(len(entries)))
 	for _, e := range entries {
 		dst = binary.BigEndian.AppendUint64(dst, e.Seq)
-		dst = binary.BigEndian.AppendUint32(dst, uint32(len(e.Data)))
-		dst = append(dst, e.Data...)
+		dst = appendBaseBytes(dst, e.Data)
 	}
 	return dst
 }
@@ -359,20 +674,22 @@ func decodeLogEntriesBin(raw []byte) ([]logEntry, error) {
 	if len(raw) < 4 {
 		return nil, errors.New("base-ha zap: truncated log response")
 	}
-	count := int(binary.BigEndian.Uint32(raw[:4]))
-	pos := 4
+	pos := 0
+	count, err := readBaseU32(raw, &pos)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]logEntry, 0, count)
-	for i := 0; i < count; i++ {
-		if pos+8 > len(raw) {
-			return nil, errors.New("base-ha zap: truncated log entry seq")
+	for i := uint32(0); i < count; i++ {
+		seq, err := readBaseU64(raw, &pos)
+		if err != nil {
+			return nil, err
 		}
-		seq := binary.BigEndian.Uint64(raw[pos : pos+8])
-		pos += 8
 		data, err := readBaseBytes(raw, &pos)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, logEntry{Seq: seq, Data: json.RawMessage(data)})
+		out = append(out, logEntry{Seq: seq, Data: data})
 	}
 	return out, nil
 }

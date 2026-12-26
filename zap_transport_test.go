@@ -1,8 +1,8 @@
 package main
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"net"
 	"testing"
 	"time"
@@ -119,37 +119,74 @@ func TestBaseZAPReplicationAndCatchupLog(t *testing.T) {
 		WriterZAPAddr: writerAddr,
 	})
 
-	// Publish a change-set over native binary ZAP.
+	ts := time.Date(2026, 12, 25, 16, 40, 0, 0, time.UTC)
 	cs := &ha.ChangeSet{
-		Node: "writer-0",
+		Node:      "writer-0",
+		Filename:  "data.db",
+		Timestamp: ts.UnixNano(),
+		Subject:   "base",
+		Changes: []ha.Change{
+			{
+				Database:  "main",
+				Table:     "records",
+				Columns:   []string{"id", "name", "active", "score", "blob", "created"},
+				PKColumns: []string{"id"},
+				Operation: "INSERT",
+				NewRowID:  42,
+				NewValues: []any{int64(42), "alpha", true, float64(99.5), []byte{0xDE, 0xAD}, ts},
+				Command:   "INSERT INTO records VALUES (?, ?, ?, ?, ?, ?)",
+				Args:      []any{int64(42), "alpha", true, float64(99.5), []byte{0xDE, 0xAD}, ts},
+				TsNs:      ts.UnixNano(),
+			},
+		},
 	}
 	if err := pub.Publish(cs); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
 
-	// Verify replica received the block on its ZAP inbound queue.
+	// Verify replica received the pure-binary ZAP block (zero JSON) and decoded every field losslessly.
 	select {
 	case env := <-sub.inbound:
 		if env.Seq != 1 {
 			t.Fatalf("received seq = %d, want 1", env.Seq)
 		}
-		var got ha.ChangeSet
-		if err := json.Unmarshal(env.Block, &got); err != nil {
-			t.Fatalf("unmarshal received changeset: %v", err)
+		if bytes.Contains(env.Block, []byte(`"process_id"`)) || bytes.Contains(env.Block, []byte(`"changes"`)) {
+			t.Fatalf("replicated block must be pure binary, found JSON field names")
 		}
-		if got.Node != "writer-0" {
-			t.Fatalf("received node = %q, want writer-0", got.Node)
+		got, err := decodeChangeSetBin(env.Block)
+		if err != nil {
+			t.Fatalf("decodeChangeSetBin: %v", err)
+		}
+		if got.Node != "writer-0" || got.Filename != "data.db" || len(got.Changes) != 1 {
+			t.Fatalf("unexpected decoded ChangeSet: %+v", got)
+		}
+		ch := got.Changes[0]
+		if ch.Table != "records" || ch.Operation != "INSERT" || ch.NewRowID != 42 || len(ch.NewValues) != 6 {
+			t.Fatalf("unexpected decoded Change: %+v", ch)
+		}
+		if ch.NewValues[0] != int64(42) || ch.NewValues[1] != "alpha" || ch.NewValues[2] != true || ch.NewValues[3] != float64(99.5) {
+			t.Fatalf("unexpected decoded typed values: %#v", ch.NewValues)
+		}
+		if !bytes.Equal(ch.NewValues[4].([]byte), []byte{0xDE, 0xAD}) {
+			t.Fatalf("unexpected decoded blob: %#v", ch.NewValues[4])
+		}
+		if !ch.NewValues[5].(time.Time).Equal(ts) {
+			t.Fatalf("unexpected decoded timestamp: %v vs %v", ch.NewValues[5], ts)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for ZAP replicated block")
 	}
 
-	// Verify catch-up log RPC reuses the bidirectional native ZAP peer connection.
+	// Verify catch-up log RPC reuses the bidirectional native ZAP peer connection and returns pure binary entries.
 	entries, err := ztReplica.FetchLog(context.Background(), writerAddr, 0)
 	if err != nil {
 		t.Fatalf("FetchLog: %v", err)
 	}
 	if len(entries) != 1 || entries[0].Seq != 1 {
 		t.Fatalf("FetchLog entries = %+v, want 1 entry with seq=1", entries)
+	}
+	gotLog, err := decodeChangeSetBin(entries[0].Data)
+	if err != nil || gotLog.Node != "writer-0" || len(gotLog.Changes) != 1 {
+		t.Fatalf("decoded log entry mismatch: got=%+v err=%v", gotLog, err)
 	}
 }

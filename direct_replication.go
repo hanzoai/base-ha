@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/json"
+	"encoding/binary"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -16,10 +16,10 @@ import (
 )
 
 // Quasar consensus-backed replication over native binary ZAP (lux.network/zap).
-// Change-sets are proposed as consensus blocks, totally ordered by the Chain
-// engine, broadcast to peers via ZAPOpBaseReplicate, and caught up via
-// ZAPOpBaseReplicateLog. Pure native ZAP — zero gRPC, zero HTTP fallback,
-// zero broker.
+// Change-sets are encoded directly in compact binary, proposed as consensus
+// blocks, totally ordered by the Chain engine, broadcast to peers via
+// ZAPOpBaseReplicate, and caught up via ZAPOpBaseReplicateLog.
+// Pure native binary ZAP — zero gRPC, zero JSON, zero HTTP fallback, zero broker.
 
 var replicationProcessID = time.Now().UnixNano()
 
@@ -65,10 +65,7 @@ func (p *ConsensusPublisher) Publish(cs *ha.ChangeSet) error {
 	seq := p.seq.Add(1)
 	cs.StreamSeq = seq
 
-	data, err := json.Marshal(cs)
-	if err != nil {
-		return err
-	}
+	data := encodeChangeSetBin(cs)
 
 	blockID := hashToID(data, seq)
 	parentID := consensus.GenesisID
@@ -258,9 +255,9 @@ func (s *ConsensusSubscriber) processBlock(env replicateEnvelope) {
 	vote.Signature = []byte("replica-ack")
 	s.chain.RecordVote(ctx, vote)
 
-	var cs ha.ChangeSet
-	if err := json.Unmarshal(env.Block, &cs); err != nil {
-		slog.Error("replicate: unmarshal failed", "error", err)
+	cs, err := decodeChangeSetBin(env.Block)
+	if err != nil {
+		slog.Error("replicate: binary decode failed", "error", err)
 		return
 	}
 
@@ -322,18 +319,18 @@ func (s *ConsensusSubscriber) catchup() {
 }
 
 // ---------------------------------------------------------------------------
-// Wire types
+// Pure binary wire types (zero JSON)
 // ---------------------------------------------------------------------------
 
 type replicateEnvelope struct {
 	Seq           uint64
 	SenderZAPAddr string
-	Block         json.RawMessage
+	Block         []byte
 }
 
 type logEntry struct {
 	Seq  uint64
-	Data json.RawMessage
+	Data []byte
 }
 
 // ---------------------------------------------------------------------------
@@ -355,7 +352,9 @@ func newChangeLog(cap int) *changeLog {
 func (l *changeLog) append(seq uint64, data []byte) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.entries[l.idx] = logEntry{Seq: seq, Data: json.RawMessage(data)}
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	l.entries[l.idx] = logEntry{Seq: seq, Data: cp}
 	l.idx = (l.idx + 1) % l.cap
 	if l.idx == 0 {
 		l.full = true
@@ -389,7 +388,9 @@ func (l *changeLog) since(seq uint64) []logEntry {
 func hashToID(data []byte, seq uint64) consensus.ID {
 	h := sha256.New()
 	h.Write(data)
-	h.Write([]byte(fmt.Sprintf("%d", seq)))
+	var seqBuf [8]byte
+	binary.BigEndian.PutUint64(seqBuf[:], seq)
+	h.Write(seqBuf[:])
 	var id consensus.ID
 	copy(id[:], h.Sum(nil))
 	return id
